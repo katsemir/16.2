@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Waste IoT Dashboard</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; background: #f5f7fb; color: #172033; }
+    header { background: #172033; color: white; padding: 16px 20px; }
+    .app { padding: 18px; display: grid; grid-template-columns: 330px 1fr; gap: 18px; }
+    .panel { background: white; border-radius: 16px; box-shadow: 0 8px 28px rgba(0,0,0,.08); padding: 16px; }
+    #map { height: 560px; border-radius: 16px; }
+    .metrics { display: grid; gap: 10px; }
+    .metric { padding: 12px; border-radius: 12px; background: #eef3ff; }
+    .critical { border-left: 6px solid #d62939; }
+    .warn { border-left: 6px solid #e5a100; }
+    .ok { border-left: 6px solid #1d9d57; }
+    input, button, select { width: 100%; padding: 10px 12px; margin: 6px 0; border-radius: 10px; border: 1px solid #ccd3df; box-sizing: border-box; }
+    button { background: #2a69ff; color: white; border: none; cursor: pointer; }
+    ul { padding-left: 18px; }
+    small.code { display:block; margin-top:8px; color:#4f5f7b; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Smart City Waste Management</h1>
+    <div id="status">Статус: не авторизовано</div>
+  </header>
+
+  <div class="app">
+    <div class="panel">
+      <h3>Вхід</h3>
+      <input id="username" value="admin" placeholder="Логін" />
+      <input id="password" value="admin123" type="password" placeholder="Пароль" />
+      <button onclick="login()">Увійти</button>
+      <small class="code">admin/admin123, driver/driver123, citizen/citizen123</small>
+
+      <h3>Метрики</h3>
+      <div class="metrics">
+        <div class="metric ok">Середня заповненість: <strong id="avg-fill">-</strong></div>
+        <div class="metric warn">Критичні контейнери: <strong id="critical-count">-</strong></div>
+        <div class="metric critical">Аномалії: <strong id="anomaly-count">-</strong></div>
+      </div>
+
+      <h3>Маршрут</h3>
+      <button onclick="loadRoute()">Оновити оптимальний маршрут</button>
+      <ul id="route-list"></ul>
+
+      <h3>Критичні сповіщення</h3>
+      <ul id="alerts"></ul>
+    </div>
+
+    <div class="panel">
+      <div id="map"></div>
+    </div>
+  </div>
+
+  <script>
+    const apiBase = window.location.origin;
+    let token = "";
+    let map = L.map('map').setView([50.4501, 30.5234], 13);
+    let markers = {};
+    let routeLine = null;
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(map);
+
+    function fillColor(fill) {
+      if (fill > 70) return 'red';
+      if (fill >= 30) return 'orange';
+      return 'green';
+    }
+
+    function putContainer(container) {
+      const color = fillColor(container.fill_level);
+      const popup = `<b>${container.id}</b><br>Заповненість: ${container.fill_level}%<br>Статус: ${container.status}<br>Прогноз 24h: ${container.predicted_24h}%`;
+      if (markers[container.id]) {
+        markers[container.id].setLatLng([container.lat, container.lng]);
+        markers[container.id].setStyle({ color, fillColor: color, fillOpacity: 0.7 });
+        markers[container.id].bindPopup(popup);
+      } else {
+        markers[container.id] = L.circle([container.lat, container.lng], {
+          radius: 120,
+          color,
+          fillColor: color,
+          fillOpacity: 0.7
+        }).addTo(map).bindPopup(popup);
+      }
+    }
+
+    function renderSummary(summary) {
+      document.getElementById('avg-fill').textContent = `${summary.average_fill_level}%`;
+      document.getElementById('critical-count').textContent = summary.critical_containers;
+      document.getElementById('anomaly-count').textContent = summary.anomaly_count;
+    }
+
+    function renderRoute(route) {
+      const list = document.getElementById('route-list');
+      list.innerHTML = '';
+      const coords = [[50.4501, 30.5234]];
+      route.ordered_stops.forEach(stop => {
+        const li = document.createElement('li');
+        li.textContent = `${stop.id} — ${stop.fill_level}% (${stop.leg_distance_km} км)`;
+        list.appendChild(li);
+        coords.push([stop.lat, stop.lng]);
+      });
+      if (routeLine) map.removeLayer(routeLine);
+      if (coords.length > 1) {
+        routeLine = L.polyline(coords, { color: '#2a69ff', weight: 4 }).addTo(map);
+      }
+    }
+
+    function addAlert(text) {
+      const li = document.createElement('li');
+      li.textContent = text;
+      const alerts = document.getElementById('alerts');
+      alerts.prepend(li);
+      while (alerts.children.length > 7) {
+        alerts.removeChild(alerts.lastChild);
+      }
+    }
+
+    async function login() {
+      const res = await fetch(`${apiBase}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: username.value, password: password.value })
+      });
+      if (!res.ok) {
+        document.getElementById('status').textContent = 'Помилка авторизації';
+        return;
+      }
+      const data = await res.json();
+      token = data.access_token;
+      document.getElementById('status').textContent = `Успішний вхід: ${data.username} (${data.role})`;
+      await loadContainers();
+      await loadRoute();
+      initWs();
+    }
+
+    async function loadContainers() {
+      const res = await fetch(`${apiBase}/api/containers`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      data.forEach(putContainer);
+      const summaryRes = await fetch(`${apiBase}/api/analytics/summary`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      renderSummary(await summaryRes.json());
+    }
+
+    async function loadRoute() {
+      if (!token) return;
+      const res = await fetch(`${apiBase}/api/routes/optimized?threshold=70`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!res.ok) return;
+      renderRoute(await res.json());
+    }
+
+    function initWs() {
+      const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${protocol}://${location.host}/ws/dashboard`);
+      ws.onopen = () => ws.send('hello');
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === 'initial_state') {
+          data.containers.forEach(putContainer);
+          renderSummary(data.summary);
+          renderRoute(data.route);
+        }
+        if (data.type === 'container_update') {
+          putContainer(data.container);
+          renderSummary(data.summary);
+          renderRoute(data.route);
+          if (data.container.fill_level > 70) {
+            addAlert(`${data.container.id} досяг ${data.container.fill_level}%`);
+          }
+          if (data.container.anomaly) {
+            addAlert(`Аномалія в ${data.container.id}: різкий стрибок заповнення`);
+          }
+        }
+        ws.send('ack');
+      };
+    }
+  </script>
+</body>
+</html>
